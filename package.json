@@ -1,0 +1,22 @@
+{
+  "name": "pi-lens",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Inspect what Pi sent toward the model provider. Local slash-command TUI — not an LLM tool.",
+  "license": "MIT",
+  "type": "module",
+  "keywords": ["pi-package", "pi", "lens", "provider", "debug"],
+  "files": [
+    "README.md",
+    "extensions"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions/index.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*"
+  }
+}
