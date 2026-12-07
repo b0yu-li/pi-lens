@@ -11,15 +11,15 @@ Ported from the `pi-deep-dive` experiment into a reusable package.
 Prefer a **package** entry (absolute path — a relative path would resolve from `~/.pi/agent/`):
 
 ```bash
-pi install /Users/boyu/projects/pi-lens
+pi install https://github.com/b0yu-li/pi-lens
 ```
 
-Then `/reload` or start a new session. `pi list` should show the path.
+Then `/reload` or start a new session. `pi list` should show the package.
 
 One-off without installing:
 
 ```bash
-pi -e /Users/boyu/projects/pi-lens
+pi -e /path/to/pi-lens
 ```
 
 ## Commands

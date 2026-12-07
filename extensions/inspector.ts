@@ -106,7 +106,9 @@ export function createLensInspector(
 		selectedEntry = undefined;
 		scrollView = undefined;
 		markdown = undefined;
-		entries = buildCaptureEntries(capture);
+		const capIdx = captures.findIndex((c) => c.id === capture.id);
+		const prevCapture = capIdx > 0 ? captures[capIdx - 1] : undefined;
+		entries = buildCaptureEntries(capture, prevCapture);
 
 		container.clear();
 		container.addChild(border);

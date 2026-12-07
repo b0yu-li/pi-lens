@@ -214,17 +214,30 @@ function summarizePayload(source: CaptureSource, payload: unknown): string {
 	const provider = pickString(obj, ["provider"]);
 	if (provider && provider !== model) parts.push(provider);
 
-	const messages = obj.messages ?? obj.input;
+	const messages = obj.messages ?? obj.contents ?? obj.input;
 	if (Array.isArray(messages)) parts.push(`${messages.length} msgs`);
 
-	const tools = obj.tools ?? obj.functions;
-	if (Array.isArray(tools)) parts.push(`${tools.length} tools`);
+	const rawTools = obj.tools ?? obj.functions;
+	if (Array.isArray(rawTools)) {
+		const toolCount = rawTools.reduce((acc: number, t: unknown) => {
+			if (t && typeof t === "object" && Array.isArray((t as { functionDeclarations?: unknown }).functionDeclarations)) {
+				return acc + (t as { functionDeclarations: unknown[] }).functionDeclarations.length;
+			}
+			return acc + 1;
+		}, 0);
+		parts.push(`${toolCount} tools`);
+	}
 
-	const system = obj.system ?? obj.instructions;
+	const system = obj.system ?? obj.instructions ?? obj.systemInstruction;
 	if (typeof system === "string" && system.length > 0) {
 		parts.push(`sys ${formatBytes(Buffer.byteLength(system, "utf8"))}`);
 	} else if (Array.isArray(system)) {
 		parts.push(`sys×${system.length}`);
+	} else if (system && typeof system === "object" && Array.isArray((system as { parts?: unknown }).parts)) {
+		const sysText = ((system as { parts: Array<{ text?: string }> }).parts || [])
+			.map((p) => (p && typeof p.text === "string" ? p.text : ""))
+			.join("");
+		if (sysText) parts.push(`sys ${formatBytes(Buffer.byteLength(sysText, "utf8"))}`);
 	} else if (Array.isArray(messages)) {
 		const sysMsg = messages.find(
 			(m) => m && typeof m === "object" && (m as { role?: string }).role === "system",

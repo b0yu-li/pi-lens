@@ -4,7 +4,13 @@
  */
 
 import type { Capture } from "./store.ts";
-import { formatTime, formatUsageDetail, looksLikeApproximateUsage } from "./store.ts";
+import { formatBytes, formatTime, formatUsageDetail, looksLikeApproximateUsage } from "./store.ts";
+import {
+	analyzeSystemPromptAnatomy,
+	diffSystemPromptPrefix,
+	extractToolTelemetry,
+	renderXrayMarkdown,
+} from "./xray.ts";
 
 const MAX_MARKDOWN_CHARS = 48_000;
 const PREVIEW_CHARS = 90;
@@ -19,13 +25,32 @@ export interface LensEntry {
 	markdown: string;
 }
 
-export function buildCaptureEntries(capture: Capture): LensEntry[] {
+export function buildCaptureEntries(capture: Capture, prevCapture?: Capture): LensEntry[] {
+	const anatomy = analyzeSystemPromptAnatomy(capture.payload);
+	const diff = prevCapture ? diffSystemPromptPrefix(prevCapture.payload, capture.payload) : null;
+	const toolTel = extractToolTelemetry(capture.payload);
+	const prefixBadge = diff
+		? diff.identical
+			? "prefix:stable"
+			: `prefix:mutated(${diff.mutatedSections.length})`
+		: "prefix:turn1";
+	const warnBadge =
+		toolTel.oversizedResults.length + toolTel.codemodeViolations.length > 0
+			? ` · ⚠️${toolTel.oversizedResults.length + toolTel.codemodeViolations.length} bloat`
+			: "";
+
 	const entries: LensEntry[] = [
 		{
 			id: "overview",
 			label: "overview",
 			description: capture.summary,
 			markdown: buildOverviewMarkdown(capture),
+		},
+		{
+			id: "xray",
+			label: "xray (harness & cache)",
+			description: `sys ${formatBytes(anatomy.totalBytes)} (${anatomy.sections.length} layers) · ${prefixBadge}${warnBadge}`,
+			markdown: renderXrayMarkdown(capture, prevCapture),
 		},
 	];
 
@@ -43,8 +68,8 @@ export function buildCaptureEntries(capture: Capture): LensEntry[] {
 		});
 	}
 
-	const tools = payload?.tools ?? payload?.functions;
-	if (Array.isArray(tools) && tools.length > 0) {
+	const tools = extractTools(payload);
+	if (tools.length > 0) {
 		entries.push({
 			id: "tools",
 			label: `tools (${tools.length})`,
@@ -114,11 +139,42 @@ function buildOverviewMarkdown(capture: Capture): string {
 
 function extractMessages(payload: Record<string, unknown> | undefined): unknown[] {
 	if (!payload) return [];
-	const candidates = [payload.messages, payload.input, payload.conversation];
-	for (const c of candidates) {
-		if (Array.isArray(c) && c.length > 0) return c;
+	const out: unknown[] = [];
+
+	// Google Vertex / Gemini top-level systemInstruction (`{ parts: [{ text }] }`)
+	if (payload.systemInstruction && typeof payload.systemInstruction === "object") {
+		const sysObj = payload.systemInstruction as Record<string, unknown>;
+		out.push({ role: "system", ...sysObj });
+	} else if (typeof payload.system === "string" && payload.system.length > 0) {
+		out.push({ role: "system", content: payload.system });
+	} else if (Array.isArray(payload.system) && payload.system.length > 0) {
+		out.push({ role: "system", content: payload.system });
 	}
-	return [];
+
+	const candidates = [payload.messages, payload.contents, payload.input, payload.conversation];
+	for (const c of candidates) {
+		if (Array.isArray(c) && c.length > 0) {
+			out.push(...c);
+			break;
+		}
+	}
+	return out;
+}
+
+function extractTools(payload: Record<string, unknown> | undefined): unknown[] {
+	if (!payload) return [];
+	const raw = payload.tools ?? payload.functions;
+	if (!Array.isArray(raw) || raw.length === 0) return [];
+	// Unwrap Google Vertex / Gemini `tools: [{ functionDeclarations: [...] }]`
+	const unwrapped: unknown[] = [];
+	for (const item of raw) {
+		if (item && typeof item === "object" && Array.isArray((item as { functionDeclarations?: unknown }).functionDeclarations)) {
+			unwrapped.push(...((item as { functionDeclarations: unknown[] }).functionDeclarations));
+		} else {
+			unwrapped.push(item);
+		}
+	}
+	return unwrapped;
 }
 
 function messageRole(msg: unknown): string {
@@ -133,9 +189,18 @@ function messageRole(msg: unknown): string {
 function messageKindHint(msg: unknown): string {
 	if (!msg || typeof msg !== "object") return String(msg).slice(0, PREVIEW_CHARS);
 	const m = msg as Record<string, unknown>;
-	if (Array.isArray(m.content)) {
-		const kinds = m.content
-			.map((c) => (c && typeof c === "object" ? String((c as { type?: string }).type ?? "?") : typeof c))
+	const blocks = Array.isArray(m.content) ? m.content : Array.isArray(m.parts) ? m.parts : undefined;
+	if (blocks) {
+		const kinds = blocks
+			.map((c) => {
+				if (!c || typeof c !== "object") return typeof c;
+				const rec = c as Record<string, unknown>;
+				if (rec.thought === true) return "thinking";
+				if (rec.functionCall) return "functionCall";
+				if (rec.functionResponse) return "functionResponse";
+				if (rec.inlineData) return "inlineData";
+				return String(rec.type ?? "text");
+			})
 			.slice(0, 4);
 		return kinds.join(", ");
 	}
@@ -147,7 +212,7 @@ function messagePlainText(msg: unknown): string {
 	if (typeof msg === "string") return msg;
 	if (!msg || typeof msg !== "object") return String(msg ?? "");
 	const m = msg as Record<string, unknown>;
-	const content = m.content ?? m.text ?? m.message;
+	const content = m.content ?? m.parts ?? m.text ?? m.message;
 	if (typeof content === "string") return content;
 	if (Array.isArray(content)) {
 		return content
@@ -155,12 +220,21 @@ function messagePlainText(msg: unknown): string {
 				if (typeof block === "string") return block;
 				if (!block || typeof block !== "object") return "";
 				const b = block as Record<string, unknown>;
+				if (b.thought === true && typeof b.text === "string") return b.text;
 				if (typeof b.text === "string") return b.text;
 				if (typeof b.content === "string") return b.content;
+				if (b.functionCall && typeof b.functionCall === "object") {
+					const fc = b.functionCall as { name?: string };
+					return `[tool ${String(fc.name ?? "")}]`;
+				}
+				if (b.functionResponse && typeof b.functionResponse === "object") {
+					const fr = b.functionResponse as { name?: string };
+					return `[toolResult ${String(fr.name ?? "")}]`;
+				}
 				if (b.type === "toolCall" || b.type === "tool_use" || b.type === "functionCall") {
 					return `[tool ${String(b.name ?? b.id ?? "")}]`;
 				}
-				if (b.type === "image" || b.type === "image_url") return "[image]";
+				if (b.type === "image" || b.type === "image_url" || b.inlineData) return "[image]";
 				if (b.type === "thinking") return typeof b.thinking === "string" ? b.thinking : "[thinking]";
 				return "";
 			})
@@ -190,7 +264,7 @@ function formatMessageMarkdown(index: number, msg: unknown): string {
 	}
 	if (lines.length > 2) lines.push("");
 
-	const content = m.content ?? m.text ?? m.message;
+	const content = m.content ?? m.parts ?? m.text ?? m.message;
 	appendContent(lines, content);
 
 	if (Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
@@ -230,6 +304,25 @@ function appendContent(lines: string[], content: unknown): void {
 		const b = block as Record<string, unknown>;
 		const type = typeof b.type === "string" ? b.type : "block";
 
+		if (b.thought === true) {
+			lines.push("### thinking", "", truncateMarkdown(String(b.text ?? b.thinking ?? "")), "");
+			continue;
+		}
+		if (b.functionCall && typeof b.functionCall === "object") {
+			appendToolCall(lines, b.functionCall);
+			continue;
+		}
+		if (b.functionResponse && typeof b.functionResponse === "object") {
+			const fr = b.functionResponse as { name?: string; response?: unknown };
+			lines.push(`### functionResponse \`${String(fr.name ?? "")}\``, "");
+			lines.push(fence("json", truncateMarkdown(JSON.stringify(fr.response ?? b.functionResponse, null, 2))), "");
+			continue;
+		}
+		if (b.inlineData && typeof b.inlineData === "object") {
+			const id = b.inlineData as { mimeType?: string };
+			lines.push(`*[omitted ${String(id.mimeType ?? "inlineData")}]*`, "");
+			continue;
+		}
 		if (type === "text" || typeof b.text === "string") {
 			lines.push(truncateMarkdown(String(b.text ?? "")), "");
 			continue;

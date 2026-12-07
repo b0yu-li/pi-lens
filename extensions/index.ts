@@ -28,19 +28,22 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { createLensInspector } from "./inspector.ts";
 import { CaptureStore, formatBytes, toTurnUsage } from "./store.ts";
+import {
+	auditSessionCaptures,
+	formatLensStatus,
+	persistAuditReport,
+} from "./xray.ts";
 
 const STATUS_KEY = "pi-lens";
 const DUMP_DIR = "pi-lens";
+
+export { formatLensStatus, persistAuditReport };
 
 export default function (pi: ExtensionAPI) {
 	const store = new CaptureStore();
 
 	const updateStatus = (ctx: ExtensionContext) => {
-		if (!store.enabled) {
-			ctx.ui.setStatus(STATUS_KEY, "lens:off");
-			return;
-		}
-		ctx.ui.setStatus(STATUS_KEY, store.size > 0 ? `lens:${store.size}` : "lens");
+		ctx.ui.setStatus(STATUS_KEY, formatLensStatus(store));
 	};
 
 	// Always fires before a model call — including Cursor SDK, which skips HTTP hooks.
@@ -72,12 +75,17 @@ export default function (pi: ExtensionAPI) {
 		updateStatus(ctx);
 	});
 
-	// Attach turn token usage once the assistant message finalizes.
+	// Attach turn token usage once the assistant message finalizes, and auto-persist .pi/pi-lens/audit.json.
 	pi.on("message_end", (event, ctx) => {
 		if (!store.enabled) return;
 		const message = event.message as { role?: string; usage?: Parameters<typeof toTurnUsage>[0] };
 		if (message.role !== "assistant" || !message.usage) return;
 		store.recordUsage(toTurnUsage(message.usage));
+		try {
+			persistAuditReport(ctx.cwd, store);
+		} catch {
+			/* ignore read-only cwd */
+		}
 		updateStatus(ctx);
 	});
 
@@ -113,9 +121,23 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 
+			if (sub === "audit" || sub === "xray") {
+				if (store.size === 0) {
+					ctx.ui.notify("No captures yet — send a prompt first.", "warning");
+					return;
+				}
+				const { jsonPath, mdPath } = persistAuditReport(ctx.cwd, store);
+				const summary = auditSessionCaptures(store.list());
+				ctx.ui.notify(
+					`Wrote ${jsonPath} & ${mdPath} (sys ${formatBytes(summary.systemAnatomy?.totalBytes ?? 0)}, stable ${summary.prefixStability.stableTurns}/${summary.prefixStability.comparableTurns}, oversized tools: ${summary.toolDiscipline.oversizedResultCount})`,
+					"info",
+				);
+				return;
+			}
+
 			if (sub && sub !== "open" && sub !== "show") {
 				ctx.ui.notify(
-					"Usage: /lens | /lens on|off | /lens clear | /lens dump [id] | /lens latest",
+					"Usage: /lens | /lens xray | /lens audit | /lens on|off | /lens clear | /lens dump [id] | /lens latest",
 					"warning",
 				);
 				return;
