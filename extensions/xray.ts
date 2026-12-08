@@ -10,7 +10,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type Capture, type CaptureStore, formatBytes, formatTokens } from "./store.ts";
 
@@ -47,24 +47,32 @@ export interface ToolResultStat {
 	oversized: boolean;
 	truncated: boolean;
 	preview: string;
+	inCurrentTurn: boolean;
 }
 
 export interface CodemodeViolation {
 	type: "CODEMODE_CEILING_INFLATION" | "CODEMODE_TRUNCATED_OUTPUT";
 	detail: string;
+	inCurrentTurn: boolean;
 }
 
-export interface TurnToolTelemetry {
+export interface ToolScopeTelemetry {
 	totalToolCalls: number;
 	codemodeCalls: number;
 	directBashCalls: number;
 	directReadCalls: number;
 	otherToolCalls: number;
+	codemodeSharePct: number;
 	toolResults: ToolResultStat[];
 	oversizedResults: ToolResultStat[];
 	codemodeViolations: CodemodeViolation[];
 	autoRetrievedMemoryCount: number;
 	autoRetrievedMemoryBytes: number;
+}
+
+export interface TurnToolTelemetry extends ToolScopeTelemetry {
+	currentTurn: ToolScopeTelemetry;
+	cumulative: ToolScopeTelemetry;
 }
 
 export interface SessionAuditSummary {
@@ -95,6 +103,8 @@ export interface SessionAuditSummary {
 		codemodeViolations: CodemodeViolation[];
 		autoRetrievedMemoryCount: number;
 		autoRetrievedMemoryBytes: number;
+		currentTurn: ToolScopeTelemetry;
+		cumulative: ToolScopeTelemetry;
 	};
 }
 
@@ -111,23 +121,38 @@ function estTok(bytes: number): number {
 }
 
 /**
- * Extracts the complete system prompt string across Google Vertex / Gemini (`systemInstruction`),
+ * Extracts the complete system prompt string across Google Vertex / Gemini (`systemInstruction` or `config.systemInstruction`),
  * Anthropic/OpenAI (`system` / `instructions`), or `messages[0].role === "system"`.
  */
 export function extractSystemPromptText(payload: unknown): string {
 	if (!payload || typeof payload !== "object") return "";
 	const obj = payload as Record<string, unknown>;
+	const cfg = obj.config && typeof obj.config === "object" ? (obj.config as Record<string, unknown>) : undefined;
 
-	// 1. Google Vertex / Gemini `systemInstruction: { parts: [{ text }] }`
-	if (obj.systemInstruction && typeof obj.systemInstruction === "object") {
-		const sys = obj.systemInstruction as { parts?: Array<{ text?: string }> };
+	// 1. Google Vertex / Gemini `systemInstruction` (top-level or `@google/genai` `config.systemInstruction`)
+	const sysInst = obj.systemInstruction ?? cfg?.systemInstruction;
+	if (typeof sysInst === "string") return sysInst;
+	if (Array.isArray(sysInst)) {
+		return sysInst
+			.map((p) => {
+				if (typeof p === "string") return p;
+				if (p && typeof p === "object" && typeof (p as { text?: string }).text === "string") {
+					return (p as { text: string }).text;
+				}
+				return "";
+			})
+			.join("\n");
+	}
+	if (sysInst && typeof sysInst === "object") {
+		const sys = sysInst as { parts?: Array<{ text?: string }>; text?: string };
 		if (Array.isArray(sys.parts)) {
 			return sys.parts.map((p) => (p && typeof p.text === "string" ? p.text : "")).join("\n");
 		}
+		if (typeof sys.text === "string") return sys.text;
 	}
 
-	// 2. Top-level `system` or `instructions`
-	const topSys = obj.system ?? obj.instructions;
+	// 2. Top-level or `config` `system` or `instructions`
+	const topSys = obj.system ?? obj.instructions ?? cfg?.system ?? cfg?.instructions;
 	if (typeof topSys === "string") return topSys;
 	if (Array.isArray(topSys)) {
 		return topSys
@@ -276,34 +301,90 @@ export function diffSystemPromptPrefix(prevPayload: unknown, currPayload: unknow
 	};
 }
 
-/**
- * Extracts tool call counts, tool result sizes, `codemode` violations, and `pi-memory`
- * auto-retrieved blocks from a capture payload (supports both OpenAI/Anthropic and Vertex/Gemini).
- */
-export function extractToolTelemetry(payload: unknown): TurnToolTelemetry {
-	const out: TurnToolTelemetry = {
+function createEmptyScopeTelemetry(): ToolScopeTelemetry {
+	return {
 		totalToolCalls: 0,
 		codemodeCalls: 0,
 		directBashCalls: 0,
 		directReadCalls: 0,
 		otherToolCalls: 0,
+		codemodeSharePct: 0,
 		toolResults: [],
 		oversizedResults: [],
 		codemodeViolations: [],
 		autoRetrievedMemoryCount: 0,
 		autoRetrievedMemoryBytes: 0,
 	};
+}
 
-	if (!payload || typeof payload !== "object") return out;
+function finalizeScopeShare(scope: ToolScopeTelemetry): void {
+	scope.codemodeSharePct =
+		scope.totalToolCalls > 0
+			? Number(((scope.codemodeCalls / scope.totalToolCalls) * 100).toFixed(1))
+			: 0;
+}
+
+/**
+ * Finds the index of the last human prompt message (`role === "user"` with text content,
+ * rather than a pure tool-result message). Everything from that message onward belongs to
+ * the Current Turn; earlier messages belong to prior turns in the Cumulative Session.
+ */
+function findLastUserPromptIndex(messages: unknown[]): number {
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const msg = messages[i];
+		if (!msg || typeof msg !== "object") continue;
+		const m = msg as Record<string, unknown>;
+		if (m.role !== "user" || m.toolCallId || m.tool_call_id) continue;
+
+		if (typeof m.content === "string" && m.content.trim().length > 0) {
+			return i;
+		}
+		const blocks = Array.isArray(m.content) ? m.content : Array.isArray(m.parts) ? m.parts : null;
+		if (blocks) {
+			const hasUserText = blocks.some((b) => {
+				if (typeof b === "string") return b.trim().length > 0;
+				if (!b || typeof b !== "object") return false;
+				const rec = b as Record<string, unknown>;
+				if (rec.functionResponse || rec.type === "toolResult" || rec.type === "tool_result") return false;
+				return typeof rec.text === "string" && rec.text.trim().length > 0;
+			});
+			if (hasUserText) return i;
+		}
+	}
+	return -1;
+}
+
+/**
+ * Extracts tool call counts, tool result sizes, `codemode` violations, and `pi-memory`
+ * auto-retrieved blocks from a capture payload (supports both OpenAI/Anthropic and Vertex/Gemini),
+ * partitioned into `currentTurn` (since the latest user text prompt) and `cumulative` (entire session).
+ */
+export function extractToolTelemetry(payload: unknown): TurnToolTelemetry {
+	const cumulative = createEmptyScopeTelemetry();
+	const currentTurn = createEmptyScopeTelemetry();
+
+	if (!payload || typeof payload !== "object") {
+		return { ...cumulative, currentTurn, cumulative };
+	}
 	const obj = payload as Record<string, unknown>;
 	const messages = (obj.messages ?? obj.contents ?? obj.input) as unknown[];
-	if (!Array.isArray(messages)) return out;
+	if (!Array.isArray(messages)) {
+		return { ...cumulative, currentTurn, cumulative };
+	}
 
-	const recordToolCall = (name: string, args: unknown) => {
-		out.totalToolCalls++;
+	const lastUserIdx = findLastUserPromptIndex(messages);
+	const turnStartIdx = lastUserIdx >= 0 ? lastUserIdx : 0;
+
+	const recordToolCallToScope = (
+		scope: ToolScopeTelemetry,
+		name: string,
+		args: unknown,
+		inCurrentTurn: boolean,
+	) => {
+		scope.totalToolCalls++;
 		const lower = (name || "").toLowerCase();
 		if (lower.includes("codemode")) {
-			out.codemodeCalls++;
+			scope.codemodeCalls++;
 			const codeStr =
 				args && typeof args === "object" && typeof (args as { code?: string }).code === "string"
 					? (args as { code: string }).code
@@ -312,29 +393,38 @@ export function extractToolTelemetry(payload: unknown): TurnToolTelemetry {
 					: "";
 			const ceilingMatch = codeStr.match(/"max_output_tokens"\s*:\s*(\d+)/);
 			if (ceilingMatch && Number(ceilingMatch[1]) > 2000) {
-				out.codemodeViolations.push({
+				scope.codemodeViolations.push({
 					type: "CODEMODE_CEILING_INFLATION",
 					detail: `codemode set max_output_tokens=${ceilingMatch[1]} (> 2000 ceiling)`,
+					inCurrentTurn,
 				});
 			}
 		} else if (lower === "bash" || lower.endsWith(":bash")) {
-			out.directBashCalls++;
+			scope.directBashCalls++;
 		} else if (lower === "read" || lower.endsWith(":read")) {
-			out.directReadCalls++;
+			scope.directReadCalls++;
 		} else {
-			out.otherToolCalls++;
+			scope.otherToolCalls++;
 		}
 	};
 
-	const recordToolResult = (toolName: string, rawOutput: unknown) => {
+	const recordToolCall = (name: string, args: unknown, inCurrentTurn: boolean) => {
+		recordToolCallToScope(cumulative, name, args, inCurrentTurn);
+		if (inCurrentTurn) recordToolCallToScope(currentTurn, name, args, true);
+	};
+
+	const recordToolResult = (toolName: string, rawOutput: unknown, inCurrentTurn: boolean) => {
 		const text = typeof rawOutput === "string" ? rawOutput : JSON.stringify(rawOutput ?? "");
 		const bytes = byteLen(text);
 		const truncated = /Warning:\s*truncated output/i.test(text);
 		if (truncated && toolName.toLowerCase().includes("codemode")) {
-			out.codemodeViolations.push({
+			const violation: CodemodeViolation = {
 				type: "CODEMODE_TRUNCATED_OUTPUT",
 				detail: `codemode output hit truncation wall (${formatBytes(bytes)})`,
-			});
+				inCurrentTurn,
+			};
+			cumulative.codemodeViolations.push(violation);
+			if (inCurrentTurn) currentTurn.codemodeViolations.push(violation);
 		}
 		const stat: ToolResultStat = {
 			toolName: toolName || "tool",
@@ -343,26 +433,38 @@ export function extractToolTelemetry(payload: unknown): TurnToolTelemetry {
 			oversized: bytes > 6_000, // > ~1,500 tokens
 			truncated,
 			preview: text.replace(/\s+/g, " ").trim().slice(0, 90),
+			inCurrentTurn,
 		};
-		out.toolResults.push(stat);
-		if (stat.oversized) out.oversizedResults.push(stat);
-	};
-
-	const checkUserTextForMemory = (text: string) => {
-		const idx = text.indexOf("## Relevant memories (auto-retrieved)");
-		if (idx !== -1) {
-			out.autoRetrievedMemoryCount++;
-			out.autoRetrievedMemoryBytes += byteLen(text.slice(idx));
+		cumulative.toolResults.push(stat);
+		if (stat.oversized) cumulative.oversizedResults.push(stat);
+		if (inCurrentTurn) {
+			currentTurn.toolResults.push(stat);
+			if (stat.oversized) currentTurn.oversizedResults.push(stat);
 		}
 	};
 
-	for (const msg of messages) {
+	const checkUserTextForMemory = (text: string, inCurrentTurn: boolean) => {
+		const idx = text.indexOf("## Relevant memories (auto-retrieved)");
+		if (idx !== -1) {
+			const memBytes = byteLen(text.slice(idx));
+			cumulative.autoRetrievedMemoryCount++;
+			cumulative.autoRetrievedMemoryBytes += memBytes;
+			if (inCurrentTurn) {
+				currentTurn.autoRetrievedMemoryCount++;
+				currentTurn.autoRetrievedMemoryBytes += memBytes;
+			}
+		}
+	};
+
+	for (let msgIdx = 0; msgIdx < messages.length; msgIdx++) {
+		const msg = messages[msgIdx];
 		if (!msg || typeof msg !== "object") continue;
 		const m = msg as Record<string, unknown>;
 		const role = typeof m.role === "string" ? m.role : "";
+		const inCurrentTurn = msgIdx >= turnStartIdx;
 
 		if (role === "tool" || role === "toolResult" || m.toolCallId || m.tool_call_id) {
-			recordToolResult(String(m.toolName ?? m.name ?? "tool"), m.content ?? m.output);
+			recordToolResult(String(m.toolName ?? m.name ?? "tool"), m.content ?? m.output, inCurrentTurn);
 			continue;
 		}
 
@@ -370,38 +472,45 @@ export function extractToolTelemetry(payload: unknown): TurnToolTelemetry {
 			for (const tc of m.tool_calls) {
 				if (tc && typeof tc === "object") {
 					const fn = (tc as { function?: { name?: string; arguments?: unknown }; name?: string; arguments?: unknown }).function ?? tc;
-					recordToolCall(String((fn as { name?: string }).name ?? "tool"), (fn as { arguments?: unknown }).arguments);
+					recordToolCall(String((fn as { name?: string }).name ?? "tool"), (fn as { arguments?: unknown }).arguments, inCurrentTurn);
 				}
 			}
 		}
 
 		const blocks = Array.isArray(m.content) ? m.content : Array.isArray(m.parts) ? m.parts : null;
 		if (typeof m.content === "string" && role === "user") {
-			checkUserTextForMemory(m.content);
+			checkUserTextForMemory(m.content, inCurrentTurn);
 		}
 		if (blocks) {
 			for (const b of blocks) {
 				if (!b || typeof b !== "object") continue;
 				const rec = b as Record<string, unknown>;
 				if (role === "user" && typeof rec.text === "string") {
-					checkUserTextForMemory(rec.text);
+					checkUserTextForMemory(rec.text, inCurrentTurn);
 				}
 				if (rec.functionCall && typeof rec.functionCall === "object") {
 					const fc = rec.functionCall as { name?: string; args?: unknown };
-					recordToolCall(String(fc.name ?? "tool"), fc.args);
+					recordToolCall(String(fc.name ?? "tool"), fc.args, inCurrentTurn);
 				} else if (rec.type === "toolCall" || rec.type === "tool_use" || rec.type === "functionCall") {
-					recordToolCall(String(rec.name ?? "tool"), rec.arguments ?? rec.input ?? rec.args);
+					recordToolCall(String(rec.name ?? "tool"), rec.arguments ?? rec.input ?? rec.args, inCurrentTurn);
 				} else if (rec.functionResponse && typeof rec.functionResponse === "object") {
 					const fr = rec.functionResponse as { name?: string; response?: unknown };
-					recordToolResult(String(fr.name ?? "tool"), fr.response);
+					recordToolResult(String(fr.name ?? "tool"), fr.response, inCurrentTurn);
 				} else if (rec.type === "toolResult" || rec.type === "tool_result") {
-					recordToolResult(String(rec.toolName ?? rec.name ?? "tool"), rec.content ?? rec.output);
+					recordToolResult(String(rec.toolName ?? rec.name ?? "tool"), rec.content ?? rec.output, inCurrentTurn);
 				}
 			}
 		}
 	}
 
-	return out;
+	finalizeScopeShare(cumulative);
+	finalizeScopeShare(currentTurn);
+
+	return {
+		...cumulative,
+		currentTurn,
+		cumulative,
+	};
 }
 
 /**
@@ -468,6 +577,8 @@ export function auditSessionCaptures(captures: readonly Capture[]): SessionAudit
 			codemodeViolations: latestTools?.codemodeViolations ?? [],
 			autoRetrievedMemoryCount: latestTools?.autoRetrievedMemoryCount ?? 0,
 			autoRetrievedMemoryBytes: latestTools?.autoRetrievedMemoryBytes ?? 0,
+			currentTurn: latestTools?.currentTurn ?? createEmptyScopeTelemetry(),
+			cumulative: latestTools?.cumulative ?? createEmptyScopeTelemetry(),
 		},
 	};
 }
@@ -479,6 +590,8 @@ export function renderXrayMarkdown(capture: Capture, prevCapture?: Capture): str
 	const anatomy = analyzeSystemPromptAnatomy(capture.payload);
 	const diff = prevCapture ? diffSystemPromptPrefix(prevCapture.payload, capture.payload) : null;
 	const tools = extractToolTelemetry(capture.payload);
+	const turn = tools.currentTurn;
+	const cum = tools.cumulative;
 	const topResults = [...tools.toolResults].sort((a, b) => b.bytes - a.bytes).slice(0, 5);
 
 	const sectionRows =
@@ -502,14 +615,25 @@ export function renderXrayMarkdown(capture: Capture, prevCapture?: Capture): str
 		topResults
 			.map(
 				(r, idx) =>
-					`| #${idx + 1} | \`${r.toolName}\` | \`${formatBytes(r.bytes)}\` (~${formatTokens(r.estTokens)} tok)${r.oversized ? " ⚠️" : ""} | ${r.preview.replace(/\|/g, "\\|") || "-"} |`,
+					`| #${idx + 1} | \`${r.inCurrentTurn ? "Turn" : "History"}\` | \`${r.toolName}\` | \`${formatBytes(r.bytes)}\` (~${formatTokens(r.estTokens)} tok)${r.oversized ? " ⚠️" : ""} | ${r.preview.replace(/\|/g, "\\|") || "-"} |`,
 			)
-			.join("\n") || "| - | *(no tool results yet)* | 0B | - |";
+			.join("\n") || "| - | - | *(no tool results yet)* | 0B | - |";
 
 	const violationLines =
 		tools.codemodeViolations.length > 0
-			? tools.codemodeViolations.map((v) => `- ⚠️ **[${v.type}]** ${v.detail}`).join("\n")
+			? tools.codemodeViolations
+					.map((v) => `- ⚠️ **[${v.type}]** (\`${v.inCurrentTurn ? "Turn" : "History"}\`) ${v.detail}`)
+					.join("\n")
 			: "- 🟢 **0 `codemode` ceiling or truncation violations**";
+
+	const turnOversizedCell =
+		turn.oversizedResults.length > 0 ? `**${turn.oversizedResults.length}** ⚠️` : "**0**";
+	const cumOversizedCell =
+		cum.oversizedResults.length > 0 ? `**${cum.oversizedResults.length}** ⚠️` : "**0**";
+	const turnViolationCell =
+		turn.codemodeViolations.length > 0 ? `**${turn.codemodeViolations.length}** ⚠️` : "**0**";
+	const cumViolationCell =
+		cum.codemodeViolations.length > 0 ? `**${cum.codemodeViolations.length}** ⚠️` : "**0**";
 
 	return [
 		`# Harness X-Ray · Capture #${capture.id}`,
@@ -535,21 +659,27 @@ export function renderXrayMarkdown(capture: Capture, prevCapture?: Capture): str
 		"",
 		"## 3. Tool Call & `codemode` Pareto Breakdown",
 		"",
-		`- **Transcript Tool Calls**: **${tools.totalToolCalls}** total (\`codemode\`: **${tools.codemodeCalls}**, direct \`bash\`: **${tools.directBashCalls}**, direct \`read\`: **${tools.directReadCalls}**, other: **${tools.otherToolCalls}**)`,
-		`- **Auto-Retrieved Memories (\`pi-memory\`)**: **${tools.autoRetrievedMemoryCount}** injection(s) (\`${formatBytes(tools.autoRetrievedMemoryBytes)}\`)`,
-		`- **Oversized Tool Results (\`> 1.5k\` tok)**: **${tools.oversizedResults.length}**`,
+		"| Metric | Current Turn | Cumulative Session |",
+		"|---|---:|---:|",
+		`| **Transcript Tool Calls** | **${turn.totalToolCalls}** | **${cum.totalToolCalls}** |`,
+		`| **\`codemode\` Calls (Share)** | **${turn.codemodeCalls}** (${turn.codemodeSharePct}%) | **${cum.codemodeCalls}** (${cum.codemodeSharePct}%) |`,
+		`| **Direct \`bash\` / \`read\` / Other** | \`${turn.directBashCalls}\` / \`${turn.directReadCalls}\` / \`${turn.otherToolCalls}\` | \`${cum.directBashCalls}\` / \`${cum.directReadCalls}\` / \`${cum.otherToolCalls}\` |`,
+		`| **Auto-Retrieved Memories (\`pi-memory\`)** | **${turn.autoRetrievedMemoryCount}** (\`${formatBytes(turn.autoRetrievedMemoryBytes)}\`) | **${cum.autoRetrievedMemoryCount}** (\`${formatBytes(cum.autoRetrievedMemoryBytes)}\`) |`,
+		`| **Oversized Tool Results (\`> 1.5k\` tok)** | ${turnOversizedCell} | ${cumOversizedCell} |`,
+		`| **\`codemode\` Violations** | ${turnViolationCell} | ${cumViolationCell} |`,
+		"",
 		violationLines,
 		"",
 		"## 4. Top 5 Heaviest Tool Results (80/20 Token Consumers)",
 		"",
-		"| Rank | Tool | Payload Size | Preview |",
-		"|---:|---|---:|---|",
+		"| Rank | Scope | Tool | Payload Size | Preview |",
+		"|---:|---|---|---:|---|",
 		topResultRows,
 	].join("\n");
 }
 
 /**
- * Formats the compact high-signal status bar string (`lens:N · Xk · R% · ⚠️W`).
+ * Formats the compact high-signal status bar string (`lens:N · Xk · R% · ⚠️W` or `⚠️T/W`).
  */
 export function formatLensStatus(store: CaptureStore): string {
 	if (!store.enabled) return "lens:off";
@@ -572,38 +702,128 @@ export function formatLensStatus(store: CaptureStore): string {
 
 	const toolTel = extractToolTelemetry(latest.payload);
 	const diff = prev ? diffSystemPromptPrefix(prev.payload, latest.payload) : null;
-	const warningCount =
+	const prefixWarn = diff && !diff.identical ? 1 : 0;
+	const turnWarningCount =
+		toolTel.currentTurn.oversizedResults.length +
+		toolTel.currentTurn.codemodeViolations.length +
+		prefixWarn;
+	const totalWarningCount =
 		toolTel.oversizedResults.length +
 		toolTel.codemodeViolations.length +
-		(diff && !diff.identical ? 1 : 0);
+		prefixWarn;
 
-	if (warningCount > 0) {
-		parts.push(`⚠️${warningCount}`);
+	if (totalWarningCount > 0) {
+		parts.push(
+			turnWarningCount === totalWarningCount
+				? `⚠️${totalWarningCount}`
+				: `⚠️${turnWarningCount}/${totalWarningCount}`,
+		);
 	}
 
 	return parts.join(" · ");
 }
 
+export interface LensHistoryEntry {
+	ts: string;
+	sessionId: string | null;
+	captureId: number;
+	model: string | null;
+	ctxTokens: number | null;
+	cacheHitPct: number | null;
+	sysBytes: number;
+	prefixMutated: boolean;
+	bloatFlags: number;
+	memBytes: number;
+}
+
 /**
- * Atomically writes `.pi/pi-lens/audit.json` and `.pi/pi-lens/audit.md` for `/harness-checkin` and `doctor.mjs`.
+ * Atomically writes `.pi/pi-lens/audit.json` and `.pi/pi-lens/audit.md` AND appends a
+ * lightweight time-series row to `.pi/pi-lens/history.jsonl` so multi-day reviews survive
+ * across session restarts.
  */
 export function persistAuditReport(
 	cwd: string,
 	store: CaptureStore,
 	configDirName = ".pi",
-): { jsonPath: string; mdPath: string } {
+	sessionId: string | null = null,
+): { jsonPath: string; mdPath: string; historyPath: string } {
 	const dir = join(cwd, configDirName, "pi-lens");
 	mkdirSync(dir, { recursive: true });
 	const list = store.list();
 	const audit = auditSessionCaptures(list);
 	const jsonPath = join(dir, "audit.json");
 	const mdPath = join(dir, "audit.md");
+	const historyPath = join(dir, "history.jsonl");
 	writeFileSync(jsonPath, JSON.stringify(audit, null, 2) + "\n", "utf8");
 
 	const latest = list[list.length - 1];
 	const prev = list.length >= 2 ? list[list.length - 2] : undefined;
 	if (latest) {
 		writeFileSync(mdPath, renderXrayMarkdown(latest, prev) + "\n", "utf8");
+		const entry: LensHistoryEntry = {
+			ts: audit.updatedAt,
+			sessionId,
+			captureId: latest.id,
+			model: audit.model,
+			ctxTokens: audit.latestContextTokens,
+			cacheHitPct: audit.latestCacheHitPercent,
+			sysBytes: audit.systemAnatomy?.totalBytes ?? 0,
+			prefixMutated: Boolean(audit.prefixStability.latestDiff && !audit.prefixStability.latestDiff.identical),
+			bloatFlags:
+				(audit.toolDiscipline?.currentTurn?.oversizedResults?.length ?? 0) +
+				(audit.toolDiscipline?.currentTurn?.codemodeViolations?.length ?? 0),
+			memBytes: audit.toolDiscipline?.currentTurn?.autoRetrievedMemoryBytes ?? 0,
+		};
+		try {
+			appendFileSync(historyPath, `${JSON.stringify(entry)}\n`, "utf8");
+		} catch {
+			/* ignore append errors */
+		}
 	}
-	return { jsonPath, mdPath };
+	return { jsonPath, mdPath, historyPath };
+}
+
+export function summarizeLensHistory(
+	cwd: string,
+	days = 14,
+	configDirName = ".pi",
+	nowMs = Date.now(),
+): {
+	turns: number;
+	sessions: number;
+	avgCacheHitPct: number | null;
+	prefixMutations: number;
+	maxSysBytes: number;
+	totalBloatFlags: number;
+} {
+	const historyPath = join(cwd, configDirName, "pi-lens", "history.jsonl");
+	if (!existsSync(historyPath)) {
+		return { turns: 0, sessions: 0, avgCacheHitPct: null, prefixMutations: 0, maxSysBytes: 0, totalBloatFlags: 0 };
+	}
+	const cutoffMs = nowMs - days * 24 * 60 * 60 * 1000;
+	const rows: LensHistoryEntry[] = [];
+	try {
+		for (const line of readFileSync(historyPath, "utf8").split("\n").filter(Boolean)) {
+			try {
+				const parsed = JSON.parse(line) as LensHistoryEntry;
+				if (Date.parse(parsed.ts) >= cutoffMs) rows.push(parsed);
+			} catch {
+				/* ignore malformed lines */
+			}
+		}
+	} catch {
+		/* ignore */
+	}
+	const sessions = new Set(rows.map((r) => r.sessionId).filter(Boolean)).size;
+	const cacheVals = rows.map((r) => r.cacheHitPct).filter((v): v is number => typeof v === "number");
+	const avgCacheHitPct =
+		cacheVals.length > 0 ? Math.round((cacheVals.reduce((a, b) => a + b, 0) / cacheVals.length) * 10) / 10 : null;
+	return {
+		turns: rows.length,
+		sessions,
+		avgCacheHitPct,
+		prefixMutations: rows.filter((r) => r.prefixMutated).length,
+		maxSysBytes: rows.reduce((m, r) => Math.max(m, r.sysBytes || 0), 0),
+		totalBloatFlags: rows.reduce((s, r) => s + (r.bloatFlags || 0), 0),
+	};
 }

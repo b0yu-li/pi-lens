@@ -32,12 +32,13 @@ import {
 	auditSessionCaptures,
 	formatLensStatus,
 	persistAuditReport,
+	summarizeLensHistory,
 } from "./xray.ts";
 
 const STATUS_KEY = "pi-lens";
 const DUMP_DIR = "pi-lens";
 
-export { formatLensStatus, persistAuditReport };
+export { formatLensStatus, persistAuditReport, summarizeLensHistory };
 
 export default function (pi: ExtensionAPI) {
 	const store = new CaptureStore();
@@ -82,7 +83,8 @@ export default function (pi: ExtensionAPI) {
 		if (message.role !== "assistant" || !message.usage) return;
 		store.recordUsage(toTurnUsage(message.usage));
 		try {
-			persistAuditReport(ctx.cwd, store);
+			const sid = ctx.sessionManager?.getSessionId?.() ?? null;
+			persistAuditReport(ctx.cwd, store, CONFIG_DIR_NAME, sid);
 		} catch {
 			/* ignore read-only cwd */
 		}

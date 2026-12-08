@@ -207,6 +207,7 @@ function summarizePayload(source: CaptureSource, payload: unknown): string {
 	}
 
 	const obj = payload as Record<string, unknown>;
+	const cfg = obj.config && typeof obj.config === "object" ? (obj.config as Record<string, unknown>) : undefined;
 
 	const model = pickString(obj, ["model", "modelId", "model_id"]);
 	if (model) parts.push(model);
@@ -217,7 +218,7 @@ function summarizePayload(source: CaptureSource, payload: unknown): string {
 	const messages = obj.messages ?? obj.contents ?? obj.input;
 	if (Array.isArray(messages)) parts.push(`${messages.length} msgs`);
 
-	const rawTools = obj.tools ?? obj.functions;
+	const rawTools = obj.tools ?? obj.functions ?? cfg?.tools ?? cfg?.functions;
 	if (Array.isArray(rawTools)) {
 		const toolCount = rawTools.reduce((acc: number, t: unknown) => {
 			if (t && typeof t === "object" && Array.isArray((t as { functionDeclarations?: unknown }).functionDeclarations)) {
@@ -228,7 +229,13 @@ function summarizePayload(source: CaptureSource, payload: unknown): string {
 		parts.push(`${toolCount} tools`);
 	}
 
-	const system = obj.system ?? obj.instructions ?? obj.systemInstruction;
+	const system =
+		obj.system ??
+		obj.instructions ??
+		obj.systemInstruction ??
+		cfg?.systemInstruction ??
+		cfg?.system ??
+		cfg?.instructions;
 	if (typeof system === "string" && system.length > 0) {
 		parts.push(`sys ${formatBytes(Buffer.byteLength(system, "utf8"))}`);
 	} else if (Array.isArray(system)) {

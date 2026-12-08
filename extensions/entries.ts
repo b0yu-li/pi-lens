@@ -34,9 +34,15 @@ export function buildCaptureEntries(capture: Capture, prevCapture?: Capture): Le
 			? "prefix:stable"
 			: `prefix:mutated(${diff.mutatedSections.length})`
 		: "prefix:turn1";
+	const turnWarnCount =
+		toolTel.currentTurn.oversizedResults.length + toolTel.currentTurn.codemodeViolations.length;
+	const totalWarnCount =
+		toolTel.oversizedResults.length + toolTel.codemodeViolations.length;
 	const warnBadge =
-		toolTel.oversizedResults.length + toolTel.codemodeViolations.length > 0
-			? ` · ⚠️${toolTel.oversizedResults.length + toolTel.codemodeViolations.length} bloat`
+		totalWarnCount > 0
+			? turnWarnCount === totalWarnCount
+				? ` · ⚠️${totalWarnCount} bloat`
+				: ` · ⚠️${turnWarnCount}/${totalWarnCount} bloat`
 			: "";
 
 	const entries: LensEntry[] = [
@@ -140,10 +146,19 @@ function buildOverviewMarkdown(capture: Capture): string {
 function extractMessages(payload: Record<string, unknown> | undefined): unknown[] {
 	if (!payload) return [];
 	const out: unknown[] = [];
+	const cfg =
+		payload.config && typeof payload.config === "object"
+			? (payload.config as Record<string, unknown>)
+			: undefined;
+	const sysInst = payload.systemInstruction ?? cfg?.systemInstruction;
 
-	// Google Vertex / Gemini top-level systemInstruction (`{ parts: [{ text }] }`)
-	if (payload.systemInstruction && typeof payload.systemInstruction === "object") {
-		const sysObj = payload.systemInstruction as Record<string, unknown>;
+	// Google Vertex / Gemini top-level or `config.systemInstruction` (`{ parts: [{ text }] }` | string | array)
+	if (typeof sysInst === "string" && sysInst.length > 0) {
+		out.push({ role: "system", content: sysInst });
+	} else if (Array.isArray(sysInst) && sysInst.length > 0) {
+		out.push({ role: "system", parts: sysInst });
+	} else if (sysInst && typeof sysInst === "object") {
+		const sysObj = sysInst as Record<string, unknown>;
 		out.push({ role: "system", ...sysObj });
 	} else if (typeof payload.system === "string" && payload.system.length > 0) {
 		out.push({ role: "system", content: payload.system });
@@ -163,7 +178,11 @@ function extractMessages(payload: Record<string, unknown> | undefined): unknown[
 
 function extractTools(payload: Record<string, unknown> | undefined): unknown[] {
 	if (!payload) return [];
-	const raw = payload.tools ?? payload.functions;
+	const cfg =
+		payload.config && typeof payload.config === "object"
+			? (payload.config as Record<string, unknown>)
+			: undefined;
+	const raw = payload.tools ?? payload.functions ?? cfg?.tools ?? cfg?.functions;
 	if (!Array.isArray(raw) || raw.length === 0) return [];
 	// Unwrap Google Vertex / Gemini `tools: [{ functionDeclarations: [...] }]`
 	const unwrapped: unknown[] = [];
