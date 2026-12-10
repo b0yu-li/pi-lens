@@ -75,6 +75,13 @@ export interface TurnToolTelemetry extends ToolScopeTelemetry {
 	cumulative: ToolScopeTelemetry;
 }
 
+export interface WireToolsSummary {
+	count: number;
+	names: string[];
+	totalBytes: number;
+	estTokens: number;
+}
+
 export interface SessionAuditSummary {
 	updatedAt: string;
 	captureCount: number;
@@ -86,6 +93,7 @@ export interface SessionAuditSummary {
 	latestCacheHitPercent: number | null;
 	avgCacheHitPercent: number | null;
 	systemAnatomy: SystemPromptAnatomy | null;
+	wireTools?: WireToolsSummary | null;
 	prefixStability: {
 		comparableTurns: number;
 		stableTurns: number;
@@ -514,6 +522,55 @@ export function extractToolTelemetry(payload: unknown): TurnToolTelemetry {
 }
 
 /**
+ * Extracts active wire tool names & schema weight across Anthropic/OpenAI (`tools[]`)
+ * and Google Vertex/Gemini (`config.tools[].functionDeclarations[]`).
+ */
+export function extractWireToolsSummary(payload: unknown): WireToolsSummary | null {
+	if (!payload || typeof payload !== "object") return null;
+	const obj = payload as Record<string, unknown>;
+	const cfg = obj.config && typeof obj.config === "object" ? (obj.config as Record<string, unknown>) : undefined;
+	const rawTools = Array.isArray(obj.tools) ? obj.tools : Array.isArray(cfg?.tools) ? cfg.tools : null;
+	if (!rawTools) return null;
+
+	const names: string[] = [];
+	const seen = new Set<string>();
+	const addName = (n: unknown) => {
+		if (typeof n === "string" && n.trim() && !seen.has(n)) {
+			seen.add(n);
+			names.push(n);
+		}
+	};
+
+	for (const t of rawTools) {
+		if (!t || typeof t !== "object") continue;
+		const rec = t as Record<string, unknown>;
+		addName(rec.name);
+		if (rec.function && typeof rec.function === "object") {
+			addName((rec.function as Record<string, unknown>).name);
+		}
+		if (Array.isArray(rec.functionDeclarations)) {
+			for (const fd of rec.functionDeclarations) {
+				if (fd && typeof fd === "object") addName((fd as Record<string, unknown>).name);
+			}
+		}
+	}
+
+	let totalBytes = 0;
+	try {
+		totalBytes = byteLen(JSON.stringify(rawTools));
+	} catch {
+		totalBytes = 0;
+	}
+
+	return {
+		count: names.length,
+		names,
+		totalBytes,
+		estTokens: estTok(totalBytes),
+	};
+}
+
+/**
  * Aggregates session-level harness telemetry from all captures in `CaptureStore`.
  */
 export function auditSessionCaptures(captures: readonly Capture[]): SessionAuditSummary {
@@ -530,6 +587,7 @@ export function auditSessionCaptures(captures: readonly Capture[]): SessionAudit
 
 	const latestDiff = latest && prev ? diffSystemPromptPrefix(prev.payload, latest.payload) : null;
 	const systemAnatomy = latest ? analyzeSystemPromptAnatomy(latest.payload) : null;
+	const wireTools = latest ? extractWireToolsSummary(latest.payload) : null;
 	const latestTools = latest ? extractToolTelemetry(latest.payload) : null;
 
 	const cacheRates = captures
@@ -560,6 +618,7 @@ export function auditSessionCaptures(captures: readonly Capture[]): SessionAudit
 			latest?.usage?.cacheHitPercent != null ? Number(latest.usage.cacheHitPercent.toFixed(1)) : null,
 		avgCacheHitPercent,
 		systemAnatomy,
+		wireTools,
 		prefixStability: {
 			comparableTurns: Math.max(0, captures.length - 1),
 			stableTurns,
@@ -732,6 +791,9 @@ export interface LensHistoryEntry {
 	cacheHitPct: number | null;
 	sysBytes: number;
 	prefixMutated: boolean;
+	mutatedSections?: string[];
+	ambientMemSharePct?: number;
+	wireToolCount?: number;
 	bloatFlags: number;
 	memBytes: number;
 }
@@ -760,6 +822,11 @@ export function persistAuditReport(
 	const prev = list.length >= 2 ? list[list.length - 2] : undefined;
 	if (latest) {
 		writeFileSync(mdPath, renderXrayMarkdown(latest, prev) + "\n", "utf8");
+		const mutatedNames =
+			audit.prefixStability.latestDiff && !audit.prefixStability.latestDiff.identical
+				? audit.prefixStability.latestDiff.mutatedSections.map((s) => s.name)
+				: [];
+		const ambientSec = audit.systemAnatomy?.sections.find((s) => /Ambient Memory/i.test(s.name));
 		const entry: LensHistoryEntry = {
 			ts: audit.updatedAt,
 			sessionId,
@@ -768,7 +835,10 @@ export function persistAuditReport(
 			ctxTokens: audit.latestContextTokens,
 			cacheHitPct: audit.latestCacheHitPercent,
 			sysBytes: audit.systemAnatomy?.totalBytes ?? 0,
-			prefixMutated: Boolean(audit.prefixStability.latestDiff && !audit.prefixStability.latestDiff.identical),
+			prefixMutated: mutatedNames.length > 0,
+			...(mutatedNames.length > 0 ? { mutatedSections: mutatedNames } : {}),
+			...(ambientSec ? { ambientMemSharePct: ambientSec.sharePct } : {}),
+			...(audit.wireTools ? { wireToolCount: audit.wireTools.count } : {}),
 			bloatFlags:
 				(audit.toolDiscipline?.currentTurn?.oversizedResults?.length ?? 0) +
 				(audit.toolDiscipline?.currentTurn?.codemodeViolations?.length ?? 0),

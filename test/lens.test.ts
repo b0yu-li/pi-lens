@@ -352,4 +352,42 @@ describe("pi-lens CaptureStore, X-Ray, Cache Diff & Harness Auditor", () => {
 			fs.rmSync(tmpDir, { recursive: true, force: true });
 		}
 	});
+
+	it("records wireTools in audit.json and mutatedSections + ambientMemSharePct in history.jsonl", () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-lens-syn-"));
+		try {
+			const store = new CaptureStore();
+			store.recordWire({
+				config: {
+					systemInstruction: sampleSysPrompt,
+					tools: [{ functionDeclarations: [{ name: "read", description: "read file" }, { name: "codemode", description: "run js" }] }],
+				},
+				contents: [],
+			});
+			persistAuditReport(tmpDir, store, ".pi", "sess-syn");
+
+			// Mutate Ambient Memory section on Turn 2
+			store.recordWire({
+				config: {
+					systemInstruction: sampleSysPrompt + "\n#lesson [[new-rule]] appended mid-session",
+					tools: [{ functionDeclarations: [{ name: "read", description: "read file" }, { name: "codemode", description: "run js" }] }],
+				},
+				contents: [],
+			});
+			const out = persistAuditReport(tmpDir, store, ".pi", "sess-syn");
+			const audit = JSON.parse(fs.readFileSync(out.jsonPath, "utf8"));
+			assert.equal(audit.wireTools.count, 2);
+			assert.deepEqual(audit.wireTools.names, ["read", "codemode"]);
+			assert.ok(audit.wireTools.totalBytes > 20);
+
+			const histLines = fs.readFileSync(out.historyPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+			const second = histLines[1];
+			assert.equal(second.prefixMutated, true);
+			assert.ok(Array.isArray(second.mutatedSections) && second.mutatedSections.some((s: string) => /Memory/i.test(s)));
+			assert.equal(second.wireToolCount, 2);
+			assert.equal(typeof second.ambientMemSharePct, "number");
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
 });
