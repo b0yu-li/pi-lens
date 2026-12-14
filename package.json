@@ -1,10 +1,13 @@
 {
   "name": "pi-lens",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Inspect what Pi sent toward the model provider. Local slash-command TUI — not an LLM tool.",
   "license": "MIT",
   "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.ts"
+  },
   "keywords": ["pi-package", "pi", "lens", "provider", "debug"],
   "files": [
     "README.md",

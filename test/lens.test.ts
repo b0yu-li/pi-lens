@@ -134,7 +134,7 @@ describe("pi-lens CaptureStore, X-Ray, Cache Diff & Harness Auditor", () => {
 						{
 							functionCall: {
 								name: "codemode",
-								args: { code: '// @options: {"max_output_tokens": 4000}\nreturn "bad";' },
+								args: { code: '// @options: {"max_output_tokens": 15000}\nreturn "bad";' },
 							},
 						},
 					],
@@ -145,7 +145,7 @@ describe("pi-lens CaptureStore, X-Ray, Cache Diff & Harness Auditor", () => {
 						{
 							functionResponse: {
 								name: "bash",
-								response: { output: "X".repeat(8_000) },
+								response: { output: "X".repeat(26_000) },
 							},
 						},
 					],
@@ -201,7 +201,7 @@ describe("pi-lens CaptureStore, X-Ray, Cache Diff & Harness Auditor", () => {
 					{
 						functionCall: {
 							name: "codemode",
-							args: { code: '// @options: {"max_output_tokens": 5000}\nreturn "bad";' },
+							args: { code: '// @options: {"max_output_tokens": 15000}\nreturn "bad";' },
 						},
 					},
 				],
@@ -209,7 +209,7 @@ describe("pi-lens CaptureStore, X-Ray, Cache Diff & Harness Auditor", () => {
 			{
 				role: "user",
 				parts: [
-					{ functionResponse: { name: "read", response: { output: "A".repeat(9_000) } } },
+					{ functionResponse: { name: "read", response: { output: "A".repeat(26_000) } } },
 					{ functionResponse: { name: "codemode", response: { output: "small" } } },
 				],
 			},
@@ -321,7 +321,7 @@ describe("pi-lens CaptureStore, X-Ray, Cache Diff & Harness Auditor", () => {
 		assert.ok(xrayEntry.description?.includes("⚠️0/2 bloat"), `unexpected xray description: ${xrayEntry.description}`);
 		assert.ok(xrayEntry.markdown.includes("| Metric | Current Turn | Cumulative Session |"));
 		assert.ok(xrayEntry.markdown.includes("| **Transcript Tool Calls** | **1** | **3** |"));
-		assert.ok(xrayEntry.markdown.includes("| **Oversized Tool Results (`> 1.5k` tok)** | **0** | **1** ⚠️ |"));
+		assert.ok(xrayEntry.markdown.includes("| **Oversized Tool Results (`> 6k` tok)** | **0** | **1** ⚠️ |"));
 		assert.ok(xrayEntry.markdown.includes("| #1 | `History` | `read` |"));
 		assert.ok(xrayEntry.markdown.includes("| #2 | `Turn` | `codemode` |"));
 	});

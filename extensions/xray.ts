@@ -400,10 +400,10 @@ export function extractToolTelemetry(payload: unknown): TurnToolTelemetry {
 					? args
 					: "";
 			const ceilingMatch = codeStr.match(/"max_output_tokens"\s*:\s*(\d+)/);
-			if (ceilingMatch && Number(ceilingMatch[1]) > 2000) {
+			if (ceilingMatch && Number(ceilingMatch[1]) > 10000) {
 				scope.codemodeViolations.push({
 					type: "CODEMODE_CEILING_INFLATION",
-					detail: `codemode set max_output_tokens=${ceilingMatch[1]} (> 2000 ceiling)`,
+					detail: `codemode set max_output_tokens=${ceilingMatch[1]} (> 10000 native default)`,
 					inCurrentTurn,
 				});
 			}
@@ -438,7 +438,7 @@ export function extractToolTelemetry(payload: unknown): TurnToolTelemetry {
 			toolName: toolName || "tool",
 			bytes,
 			estTokens: estTok(bytes),
-			oversized: bytes > 6_000, // > ~1,500 tokens
+			oversized: bytes > 24_000, // > ~6,000 tokens (true runaway payload)
 			truncated,
 			preview: text.replace(/\s+/g, " ").trim().slice(0, 90),
 			inCurrentTurn,
@@ -724,7 +724,7 @@ export function renderXrayMarkdown(capture: Capture, prevCapture?: Capture): str
 		`| **\`codemode\` Calls (Share)** | **${turn.codemodeCalls}** (${turn.codemodeSharePct}%) | **${cum.codemodeCalls}** (${cum.codemodeSharePct}%) |`,
 		`| **Direct \`bash\` / \`read\` / Other** | \`${turn.directBashCalls}\` / \`${turn.directReadCalls}\` / \`${turn.otherToolCalls}\` | \`${cum.directBashCalls}\` / \`${cum.directReadCalls}\` / \`${cum.otherToolCalls}\` |`,
 		`| **Auto-Retrieved Memories (\`pi-memory\`)** | **${turn.autoRetrievedMemoryCount}** (\`${formatBytes(turn.autoRetrievedMemoryBytes)}\`) | **${cum.autoRetrievedMemoryCount}** (\`${formatBytes(cum.autoRetrievedMemoryBytes)}\`) |`,
-		`| **Oversized Tool Results (\`> 1.5k\` tok)** | ${turnOversizedCell} | ${cumOversizedCell} |`,
+		`| **Oversized Tool Results (\`> 6k\` tok)** | ${turnOversizedCell} | ${cumOversizedCell} |`,
 		`| **\`codemode\` Violations** | ${turnViolationCell} | ${cumViolationCell} |`,
 		"",
 		violationLines,
