@@ -34,10 +34,8 @@ export function buildCaptureEntries(capture: Capture, prevCapture?: Capture): Le
 			? "prefix:stable"
 			: `prefix:mutated(${diff.mutatedSections.length})`
 		: "prefix:turn1";
-	const turnWarnCount =
-		toolTel.currentTurn.oversizedResults.length + toolTel.currentTurn.codemodeViolations.length;
-	const totalWarnCount =
-		toolTel.oversizedResults.length + toolTel.codemodeViolations.length;
+	const turnWarnCount = toolTel.currentTurn.oversizedResults.length;
+	const totalWarnCount = toolTel.oversizedResults.length;
 	const warnBadge =
 		totalWarnCount > 0
 			? turnWarnCount === totalWarnCount

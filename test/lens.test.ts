@@ -123,7 +123,7 @@ describe("pi-lens CaptureStore, X-Ray, Cache Diff & Harness Auditor", () => {
 		assert.ok((diff23.mutatedSections[0]?.deltaBytes ?? 0) > 0);
 	});
 
-	it("audits codemode ceiling inflation, oversized tool dumps, and persists .pi/pi-lens/audit.json", () => {
+	it("flags truly oversized tool dumps (>10k tok) without regex-policing native codemode, and persists .pi/pi-lens/audit.json", () => {
 		const store = new CaptureStore();
 		store.recordWire({
 			systemInstruction: { parts: [{ text: sampleSysPrompt }] },
@@ -134,7 +134,7 @@ describe("pi-lens CaptureStore, X-Ray, Cache Diff & Harness Auditor", () => {
 						{
 							functionCall: {
 								name: "codemode",
-								args: { code: '// @options: {"max_output_tokens": 15000}\nreturn "bad";' },
+								args: { code: '// reading source with "max_output_tokens": 15000\nreturn "ok";' },
 							},
 						},
 					],
@@ -144,8 +144,14 @@ describe("pi-lens CaptureStore, X-Ray, Cache Diff & Harness Auditor", () => {
 					parts: [
 						{
 							functionResponse: {
+								name: "codemode",
+								response: { output: 'Script completed\nOutput:\n\n{"snippet":"Warning: truncated output (original token count: 12000)"}' },
+							},
+						},
+						{
+							functionResponse: {
 								name: "bash",
-								response: { output: "X".repeat(26_000) },
+								response: { output: "X".repeat(42_000) },
 							},
 						},
 					],
@@ -154,14 +160,13 @@ describe("pi-lens CaptureStore, X-Ray, Cache Diff & Harness Auditor", () => {
 		});
 
 		const tel = extractToolTelemetry(store.latest()!.payload);
-		assert.equal(tel.codemodeViolations.length, 1);
-		assert.equal(tel.codemodeViolations[0]?.type, "CODEMODE_CEILING_INFLATION");
+		// Only the >40KB (>10k tok) bash result is flagged; native codemode quoting truncation text is NOT flagged
 		assert.equal(tel.oversizedResults.length, 1);
 		assert.equal(tel.oversizedResults[0]?.toolName, "bash");
 
-		// Status bar includes warning badge (`⚠️2`: 1 oversized + 1 ceiling violation)
+		// Status bar includes warning badge (`⚠️1`: 1 oversized >10k tok result)
 		const status = formatLensStatus(store);
-		assert.ok(status.includes("⚠️2"), `expected warning badge in status: ${status}`);
+		assert.ok(status.includes("⚠️1"), `expected warning badge in status: ${status}`);
 
 		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-lens-audit-"));
 		try {
@@ -170,7 +175,6 @@ describe("pi-lens CaptureStore, X-Ray, Cache Diff & Harness Auditor", () => {
 			assert.ok(fs.existsSync(mdPath));
 			const summary = JSON.parse(fs.readFileSync(jsonPath, "utf8"));
 			assert.equal(summary.toolDiscipline.oversizedResultCount, 1);
-			assert.equal(summary.toolDiscipline.codemodeViolations.length, 1);
 			const anatomy = analyzeSystemPromptAnatomy(store.latest()!.payload);
 			assert.ok(anatomy.sections.length >= 5);
 			const sessionAudit = auditSessionCaptures(store.list());
@@ -183,7 +187,7 @@ describe("pi-lens CaptureStore, X-Ray, Cache Diff & Harness Auditor", () => {
 	it("supports @google/genai nested config.systemInstruction & config.tools and separates Current Turn vs Cumulative Session", () => {
 		const store = new CaptureStore();
 
-		// Turn 1: @google/genai Vertex AI shape (`config.systemInstruction`, `config.tools`), with 1 oversized read + 1 ceiling violation
+		// Turn 1: @google/genai Vertex AI shape (`config.systemInstruction`, `config.tools`), with 1 oversized (>10k tok) read
 		const turn1Contents = [
 			{
 				role: "user",
@@ -201,7 +205,7 @@ describe("pi-lens CaptureStore, X-Ray, Cache Diff & Harness Auditor", () => {
 					{
 						functionCall: {
 							name: "codemode",
-							args: { code: '// @options: {"max_output_tokens": 15000}\nreturn "bad";' },
+							args: { code: 'return "ok";' },
 						},
 					},
 				],
@@ -209,7 +213,7 @@ describe("pi-lens CaptureStore, X-Ray, Cache Diff & Harness Auditor", () => {
 			{
 				role: "user",
 				parts: [
-					{ functionResponse: { name: "read", response: { output: "A".repeat(26_000) } } },
+					{ functionResponse: { name: "read", response: { output: "A".repeat(42_000) } } },
 					{ functionResponse: { name: "codemode", response: { output: "small" } } },
 				],
 			},
@@ -243,10 +247,10 @@ describe("pi-lens CaptureStore, X-Ray, Cache Diff & Harness Auditor", () => {
 		assert.ok(entries1.some((e) => e.label === "#0  system" && e.markdown.includes("Layer 1 Core OS")));
 		assert.ok(entries1.some((e) => e.id === "tools" && e.label === "tools (2)"));
 
-		// On Turn 1, Current Turn == Cumulative Session (`⚠️2`)
-		assert.equal(formatLensStatus(store), "lens:1 · ⚠️2");
+		// On Turn 1, Current Turn == Cumulative Session (`⚠️1`)
+		assert.equal(formatLensStatus(store), "lens:1 · ⚠️1");
 
-		// Turn 2: User sends a new prompt; agent runs 1 clean codemode call (`max_output_tokens: 1500`, small output)
+		// Turn 2: User sends a new prompt; agent runs 1 clean codemode call
 		const turn2Contents = [
 			...turn1Contents,
 			{
@@ -263,7 +267,7 @@ describe("pi-lens CaptureStore, X-Ray, Cache Diff & Harness Auditor", () => {
 					{
 						functionCall: {
 							name: "codemode",
-							args: { code: '// @options: {"max_output_tokens": 1500}\nreturn "clean";' },
+							args: { code: 'return "clean";' },
 						},
 					},
 				],
@@ -295,33 +299,31 @@ describe("pi-lens CaptureStore, X-Ray, Cache Diff & Harness Auditor", () => {
 		const cap2 = store.latest()!;
 		const tel2 = extractToolTelemetry(cap2.payload);
 
-		// Current Turn is 100% clean (1 codemode call, 0 oversized, 0 violations, 1 memory)
+		// Current Turn is 100% clean (1 codemode call, 0 oversized, 1 memory)
 		assert.equal(tel2.currentTurn.totalToolCalls, 1);
 		assert.equal(tel2.currentTurn.codemodeCalls, 1);
 		assert.equal(tel2.currentTurn.directReadCalls, 0);
 		assert.equal(tel2.currentTurn.codemodeSharePct, 100);
 		assert.equal(tel2.currentTurn.oversizedResults.length, 0);
-		assert.equal(tel2.currentTurn.codemodeViolations.length, 0);
 		assert.equal(tel2.currentTurn.autoRetrievedMemoryCount, 1);
 
-		// Cumulative Session includes Turn 1 + Turn 2 (3 total calls: 2 codemode + 1 read, 1 oversized, 1 violation, 2 memories)
+		// Cumulative Session includes Turn 1 + Turn 2 (3 total calls: 2 codemode + 1 read, 1 oversized, 2 memories)
 		assert.equal(tel2.cumulative.totalToolCalls, 3);
 		assert.equal(tel2.cumulative.codemodeCalls, 2);
 		assert.equal(tel2.cumulative.directReadCalls, 1);
 		assert.equal(tel2.cumulative.oversizedResults.length, 1);
-		assert.equal(tel2.cumulative.codemodeViolations.length, 1);
 		assert.equal(tel2.cumulative.autoRetrievedMemoryCount, 2);
 
-		// Status bar distinguishes Turn (0) vs Cumulative (2): `⚠️0/2`
-		assert.equal(formatLensStatus(store), "lens:2 · ⚠️0/2");
+		// Status bar distinguishes Turn (0) vs Cumulative (1): `⚠️0/1`
+		assert.equal(formatLensStatus(store), "lens:2 · ⚠️0/1");
 
 		// Entries & X-Ray Markdown include the 2-column table and Turn/History scope tags
 		const entries2 = buildCaptureEntries(cap2, cap1);
 		const xrayEntry = entries2.find((e) => e.id === "xray")!;
-		assert.ok(xrayEntry.description?.includes("⚠️0/2 bloat"), `unexpected xray description: ${xrayEntry.description}`);
+		assert.ok(xrayEntry.description?.includes("⚠️0/1 bloat"), `unexpected xray description: ${xrayEntry.description}`);
 		assert.ok(xrayEntry.markdown.includes("| Metric | Current Turn | Cumulative Session |"));
 		assert.ok(xrayEntry.markdown.includes("| **Transcript Tool Calls** | **1** | **3** |"));
-		assert.ok(xrayEntry.markdown.includes("| **Oversized Tool Results (`> 6k` tok)** | **0** | **1** ⚠️ |"));
+		assert.ok(xrayEntry.markdown.includes("| **Oversized Tool Results (`> 10k` tok)** | **0** | **1** ⚠️ |"));
 		assert.ok(xrayEntry.markdown.includes("| #1 | `History` | `read` |"));
 		assert.ok(xrayEntry.markdown.includes("| #2 | `Turn` | `codemode` |"));
 	});

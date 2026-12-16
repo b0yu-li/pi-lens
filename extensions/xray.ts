@@ -1,12 +1,12 @@
 /**
  * extensions/xray.ts
  *
- * Harness X-Ray, Prompt-Cache Prefix Diffing, and `codemode` Discipline Auditor for `pi-lens`.
+ * Harness X-Ray, Prompt-Cache Prefix Diffing, and Tool-Result Pareto Auditor for `pi-lens`.
  *
- * Turns raw provider captures into actionable Pareto diagnostics:
+ * Turns raw provider captures into neutral, tool-agnostic Pareto diagnostics:
  * 1. System Prompt 2-Layer & Memory Anatomy (`analyzeSystemPromptAnatomy`)
  * 2. Turn-over-Turn Prompt Cache Prefix Stability & Diff (`diffSystemPromptPrefix`)
- * 3. Tool Result Token Pareto & `codemode` Discipline Audit (`extractToolTelemetry`, `auditSessionCaptures`)
+ * 3. Tool Result Token Pareto & Context Audit (`extractToolTelemetry`, `auditSessionCaptures`)
  */
 
 import { createHash } from "node:crypto";
@@ -45,14 +45,7 @@ export interface ToolResultStat {
 	bytes: number;
 	estTokens: number;
 	oversized: boolean;
-	truncated: boolean;
 	preview: string;
-	inCurrentTurn: boolean;
-}
-
-export interface CodemodeViolation {
-	type: "CODEMODE_CEILING_INFLATION" | "CODEMODE_TRUNCATED_OUTPUT";
-	detail: string;
 	inCurrentTurn: boolean;
 }
 
@@ -65,7 +58,6 @@ export interface ToolScopeTelemetry {
 	codemodeSharePct: number;
 	toolResults: ToolResultStat[];
 	oversizedResults: ToolResultStat[];
-	codemodeViolations: CodemodeViolation[];
 	autoRetrievedMemoryCount: number;
 	autoRetrievedMemoryBytes: number;
 }
@@ -108,7 +100,6 @@ export interface SessionAuditSummary {
 		codemodeSharePct: number;
 		oversizedResultCount: number;
 		top5HeaviestResults: ToolResultStat[];
-		codemodeViolations: CodemodeViolation[];
 		autoRetrievedMemoryCount: number;
 		autoRetrievedMemoryBytes: number;
 		currentTurn: ToolScopeTelemetry;
@@ -319,7 +310,6 @@ function createEmptyScopeTelemetry(): ToolScopeTelemetry {
 		codemodeSharePct: 0,
 		toolResults: [],
 		oversizedResults: [],
-		codemodeViolations: [],
 		autoRetrievedMemoryCount: 0,
 		autoRetrievedMemoryBytes: 0,
 	};
@@ -363,9 +353,10 @@ function findLastUserPromptIndex(messages: unknown[]): number {
 }
 
 /**
- * Extracts tool call counts, tool result sizes, `codemode` violations, and `pi-memory`
- * auto-retrieved blocks from a capture payload (supports both OpenAI/Anthropic and Vertex/Gemini),
- * partitioned into `currentTurn` (since the latest user text prompt) and `cumulative` (entire session).
+ * Extracts tool call counts, tool result sizes, and `pi-memory` auto-retrieved blocks from a
+ * capture payload (supports both OpenAI/Anthropic and Vertex/Gemini), partitioned into
+ * `currentTurn` (since the latest user text prompt) and `cumulative` (entire session).
+ * Trusts Pi's native `codemode` without custom regex policing.
  */
 export function extractToolTelemetry(payload: unknown): TurnToolTelemetry {
 	const cumulative = createEmptyScopeTelemetry();
@@ -383,30 +374,11 @@ export function extractToolTelemetry(payload: unknown): TurnToolTelemetry {
 	const lastUserIdx = findLastUserPromptIndex(messages);
 	const turnStartIdx = lastUserIdx >= 0 ? lastUserIdx : 0;
 
-	const recordToolCallToScope = (
-		scope: ToolScopeTelemetry,
-		name: string,
-		args: unknown,
-		inCurrentTurn: boolean,
-	) => {
+	const recordToolCallToScope = (scope: ToolScopeTelemetry, name: string) => {
 		scope.totalToolCalls++;
 		const lower = (name || "").toLowerCase();
 		if (lower.includes("codemode")) {
 			scope.codemodeCalls++;
-			const codeStr =
-				args && typeof args === "object" && typeof (args as { code?: string }).code === "string"
-					? (args as { code: string }).code
-					: typeof args === "string"
-					? args
-					: "";
-			const ceilingMatch = codeStr.match(/"max_output_tokens"\s*:\s*(\d+)/);
-			if (ceilingMatch && Number(ceilingMatch[1]) > 10000) {
-				scope.codemodeViolations.push({
-					type: "CODEMODE_CEILING_INFLATION",
-					detail: `codemode set max_output_tokens=${ceilingMatch[1]} (> 10000 native default)`,
-					inCurrentTurn,
-				});
-			}
 		} else if (lower === "bash" || lower.endsWith(":bash")) {
 			scope.directBashCalls++;
 		} else if (lower === "read" || lower.endsWith(":read")) {
@@ -416,30 +388,19 @@ export function extractToolTelemetry(payload: unknown): TurnToolTelemetry {
 		}
 	};
 
-	const recordToolCall = (name: string, args: unknown, inCurrentTurn: boolean) => {
-		recordToolCallToScope(cumulative, name, args, inCurrentTurn);
-		if (inCurrentTurn) recordToolCallToScope(currentTurn, name, args, true);
+	const recordToolCall = (name: string, _args: unknown, inCurrentTurn: boolean) => {
+		recordToolCallToScope(cumulative, name);
+		if (inCurrentTurn) recordToolCallToScope(currentTurn, name);
 	};
 
 	const recordToolResult = (toolName: string, rawOutput: unknown, inCurrentTurn: boolean) => {
 		const text = typeof rawOutput === "string" ? rawOutput : JSON.stringify(rawOutput ?? "");
 		const bytes = byteLen(text);
-		const truncated = /Warning:\s*truncated output/i.test(text);
-		if (truncated && toolName.toLowerCase().includes("codemode")) {
-			const violation: CodemodeViolation = {
-				type: "CODEMODE_TRUNCATED_OUTPUT",
-				detail: `codemode output hit truncation wall (${formatBytes(bytes)})`,
-				inCurrentTurn,
-			};
-			cumulative.codemodeViolations.push(violation);
-			if (inCurrentTurn) currentTurn.codemodeViolations.push(violation);
-		}
 		const stat: ToolResultStat = {
 			toolName: toolName || "tool",
 			bytes,
 			estTokens: estTok(bytes),
-			oversized: bytes > 24_000, // > ~6,000 tokens (true runaway payload)
-			truncated,
+			oversized: bytes > 40_000, // > ~10,000 tokens (above Pi's native default ceiling)
 			preview: text.replace(/\s+/g, " ").trim().slice(0, 90),
 			inCurrentTurn,
 		};
@@ -633,7 +594,6 @@ export function auditSessionCaptures(captures: readonly Capture[]): SessionAudit
 			codemodeSharePct,
 			oversizedResultCount: latestTools?.oversizedResults.length ?? 0,
 			top5HeaviestResults,
-			codemodeViolations: latestTools?.codemodeViolations ?? [],
 			autoRetrievedMemoryCount: latestTools?.autoRetrievedMemoryCount ?? 0,
 			autoRetrievedMemoryBytes: latestTools?.autoRetrievedMemoryBytes ?? 0,
 			currentTurn: latestTools?.currentTurn ?? createEmptyScopeTelemetry(),
@@ -678,21 +638,10 @@ export function renderXrayMarkdown(capture: Capture, prevCapture?: Capture): str
 			)
 			.join("\n") || "| - | - | *(no tool results yet)* | 0B | - |";
 
-	const violationLines =
-		tools.codemodeViolations.length > 0
-			? tools.codemodeViolations
-					.map((v) => `- ⚠️ **[${v.type}]** (\`${v.inCurrentTurn ? "Turn" : "History"}\`) ${v.detail}`)
-					.join("\n")
-			: "- 🟢 **0 `codemode` ceiling or truncation violations**";
-
 	const turnOversizedCell =
 		turn.oversizedResults.length > 0 ? `**${turn.oversizedResults.length}** ⚠️` : "**0**";
 	const cumOversizedCell =
 		cum.oversizedResults.length > 0 ? `**${cum.oversizedResults.length}** ⚠️` : "**0**";
-	const turnViolationCell =
-		turn.codemodeViolations.length > 0 ? `**${turn.codemodeViolations.length}** ⚠️` : "**0**";
-	const cumViolationCell =
-		cum.codemodeViolations.length > 0 ? `**${cum.codemodeViolations.length}** ⚠️` : "**0**";
 
 	return [
 		`# Harness X-Ray · Capture #${capture.id}`,
@@ -724,10 +673,7 @@ export function renderXrayMarkdown(capture: Capture, prevCapture?: Capture): str
 		`| **\`codemode\` Calls (Share)** | **${turn.codemodeCalls}** (${turn.codemodeSharePct}%) | **${cum.codemodeCalls}** (${cum.codemodeSharePct}%) |`,
 		`| **Direct \`bash\` / \`read\` / Other** | \`${turn.directBashCalls}\` / \`${turn.directReadCalls}\` / \`${turn.otherToolCalls}\` | \`${cum.directBashCalls}\` / \`${cum.directReadCalls}\` / \`${cum.otherToolCalls}\` |`,
 		`| **Auto-Retrieved Memories (\`pi-memory\`)** | **${turn.autoRetrievedMemoryCount}** (\`${formatBytes(turn.autoRetrievedMemoryBytes)}\`) | **${cum.autoRetrievedMemoryCount}** (\`${formatBytes(cum.autoRetrievedMemoryBytes)}\`) |`,
-		`| **Oversized Tool Results (\`> 6k\` tok)** | ${turnOversizedCell} | ${cumOversizedCell} |`,
-		`| **\`codemode\` Violations** | ${turnViolationCell} | ${cumViolationCell} |`,
-		"",
-		violationLines,
+		`| **Oversized Tool Results (\`> 10k\` tok)** | ${turnOversizedCell} | ${cumOversizedCell} |`,
 		"",
 		"## 4. Top 5 Heaviest Tool Results (80/20 Token Consumers)",
 		"",
@@ -762,14 +708,8 @@ export function formatLensStatus(store: CaptureStore): string {
 	const toolTel = extractToolTelemetry(latest.payload);
 	const diff = prev ? diffSystemPromptPrefix(prev.payload, latest.payload) : null;
 	const prefixWarn = diff && !diff.identical ? 1 : 0;
-	const turnWarningCount =
-		toolTel.currentTurn.oversizedResults.length +
-		toolTel.currentTurn.codemodeViolations.length +
-		prefixWarn;
-	const totalWarningCount =
-		toolTel.oversizedResults.length +
-		toolTel.codemodeViolations.length +
-		prefixWarn;
+	const turnWarningCount = toolTel.currentTurn.oversizedResults.length + prefixWarn;
+	const totalWarningCount = toolTel.oversizedResults.length + prefixWarn;
 
 	if (totalWarningCount > 0) {
 		parts.push(
@@ -839,9 +779,7 @@ export function persistAuditReport(
 			...(mutatedNames.length > 0 ? { mutatedSections: mutatedNames } : {}),
 			...(ambientSec ? { ambientMemSharePct: ambientSec.sharePct } : {}),
 			...(audit.wireTools ? { wireToolCount: audit.wireTools.count } : {}),
-			bloatFlags:
-				(audit.toolDiscipline?.currentTurn?.oversizedResults?.length ?? 0) +
-				(audit.toolDiscipline?.currentTurn?.codemodeViolations?.length ?? 0),
+			bloatFlags: audit.toolDiscipline?.currentTurn?.oversizedResults?.length ?? 0,
 			memBytes: audit.toolDiscipline?.currentTurn?.autoRetrievedMemoryBytes ?? 0,
 		};
 		try {
